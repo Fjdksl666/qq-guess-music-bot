@@ -137,6 +137,25 @@ bot.on("message", async (ctx, msg) => {
       return;
     }
 
+    // 每一局开始前重扫一次曲库：新加的歌立刻能抽到，改过的歌会重读标签（其余走缓存，很快）
+    if (/^猜歌/.test(cleanText)) {
+      try {
+        const t0 = Date.now();
+        const fresh = await scanLibraries(cfg.曲库根目录, cfg.只扫这些曲库 || [], {
+          cachePath: path.join(root, "cache", "tags.json"),
+          log,
+        });
+        if (fresh.length) {
+          libraries.length = 0;
+          libraries.push(...fresh);
+          game.libs = libraries;
+          log.info(`开局前重扫曲库：${fresh.length} 个曲库，共 ${fresh.reduce((n, l) => n + l.songs.length, 0)} 首，用时 ${Date.now() - t0} ms`);
+        }
+      } catch (err) {
+        log.warn("重扫曲库失败，先用旧的：", err?.message || String(err));
+      }
+    }
+
     // 同一个群的消息排队处理：两人同时抢答时不会各自判一遍、并发打 QQ 接口
     const gid = msg.replyTarget?.targetId || "default";
     const prev = queues.get(gid) || Promise.resolve();
