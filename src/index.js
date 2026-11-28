@@ -59,7 +59,10 @@ if (!cfg.appId || !cfg.appSecret) {
 cfg.appSecret = process.env.QQBOT_SECRET || cfg.appSecret;
 
 log.info(`曲库根目录：${cfg.曲库根目录}`);
-const libraries = scanLibraries(cfg.曲库根目录, cfg.只扫这些曲库 || []);
+const libraries = await scanLibraries(cfg.曲库根目录, cfg.只扫这些曲库 || [], {
+  cachePath: path.join(root, "cache", "tags.json"),
+  log,
+});
 for (const l of libraries) {
   log.info(`曲库 ${l.key}：${l.songs.length} 首，有歌词 ${l.songs.filter((s) => s.lrc).length} 首`);
 }

@@ -9,7 +9,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 const cfg = JSON.parse(fs.readFileSync(path.join(root, "config.json"), "utf8"));
 
-const libs = scanLibraries(cfg.曲库根目录, cfg.只扫这些曲库 || []);
+const libs = await scanLibraries(cfg.曲库根目录, cfg.只扫这些曲库 || [], {
+  cachePath: path.join(root, "cache", "tags.json"),
+  log: console,
+});
 console.log(`扫到 ${libs.length} 个曲库：`);
 for (const l of libs) {
   const withLrc = l.songs.filter((s) => s.lrc);

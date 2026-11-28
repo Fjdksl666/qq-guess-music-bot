@@ -10,6 +10,7 @@
     "scan": "node src/scan.js"
   },
   "dependencies": {
-    "@tencent-connect/qqbot-nodejs": "1.0.5"
+    "@tencent-connect/qqbot-nodejs": "1.0.5",
+    "music-metadata": "^13.0.2"
   }
 }

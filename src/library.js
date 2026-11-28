@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { parseFile } from "music-metadata";
 
 const AUDIO_EXT = new Set([".mp3", ".flac", ".wav", ".m4a", ".ogg"]);
 
@@ -26,24 +27,23 @@ function stripQuotes(s) {
 /** 把文件名切成左右两半，没有破折号就返回 null */
 function splitName(fileName) {
   let base = cleanName(path.basename(fileName, path.extname(fileName))).trim();
-  base = base.replace(/^[-－—–]+\s*/, ""); // 有的文件是 "- 歌名"，没有歌手
+  base = base.replace(/^[-－—–]+\s*/, "");
   const m = base.match(/^(.{1,60}?)\s*[-－—–]\s*(.+)$/);
   if (!m) return { base, left: "", right: "" };
   return { base, left: m[1].trim(), right: stripQuotes(m[2].trim()) };
 }
 
-/**
- * 单看 "A - B" 分不出哪个是歌手：有的歌单是"歌手 - 歌名"，有的是"歌名 - 歌手"。
- * 靠整张歌单里谁反复出现来判断：反复出现的那个八成是歌手。
- */
 const normKey = (s) => String(s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
+/**
+ * 标签读不到时退回猜：整张歌单里反复出现的那个八成是歌手。
+ */
 function decideSide(left, right, counts) {
   if (!left || !right) return { artist: "", title: right || left };
   const lc = counts.get(normKey(left)) || 0;
   const rc = counts.get(normKey(right)) || 0;
-  if (rc > lc) return { artist: right, title: left }; // 右边是歌手
-  return { artist: left, title: right }; // 左边是歌手（默认）
+  if (rc > lc) return { artist: right, title: left };
+  return { artist: left, title: right };
 }
 
 /** 给单个文件名用（没有整张歌单参考，按"歌手 - 歌名"猜） */
@@ -53,11 +53,53 @@ export function parseFileName(fileName) {
   return d.artist ? d : { artist: "", title: stripQuotes(base) };
 }
 
+function firstStr(v) {
+  if (Array.isArray(v)) return v.find((x) => typeof x === "string" && x.trim()) || "";
+  return typeof v === "string" ? v : "";
+}
+
+/** 读音频标签（标题、歌手），失败返回 null */
+async function readTags(file) {
+  try {
+    const md = await parseFile(file, { duration: false, skipCovers: true });
+    const c = md.common || {};
+    const title = firstStr(c.title).trim();
+    const rawArtist = c.artist ?? c.albumartist;
+    const artist = (Array.isArray(rawArtist) ? rawArtist.filter(Boolean).join("、") : firstStr(rawArtist) || "").trim();
+    if (!title) return null;
+    return { title: stripQuotes(title), artist };
+  } catch {
+    return null;
+  }
+}
+
+function loadCache(cachePath) {
+  try {
+    return JSON.parse(fs.readFileSync(cachePath, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return {};
+  }
+}
+
+function saveCache(cachePath, cache) {
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(cachePath, JSON.stringify(cache), "utf8");
+  } catch {
+    /* 缓存写不了无所谓 */
+  }
+}
+
 /**
  * 扫曲库根目录下的一级子文件夹，每个子文件夹算一个曲库。
- * @returns {Array<{key:string, dir:string, songs:Array<{title:string,artist:string,file:string,lrc:string|null}>}>}
+ * 优先读文件标签里的标题/歌手，读不到再退回按文件名猜。
+ * @returns {Promise<Array<{key:string, dir:string, songs:Array<{title:string,artist:string,file:string,lrc:string|null}>}>>}
  */
-export function scanLibraries(rootDir, only = []) {
+export async function scanLibraries(rootDir, only = [], opts = {}) {
+  const cachePath = opts.cachePath || path.join(process.cwd(), "cache", "tags.json");
+  const log = opts.log || console;
+  const cache = loadCache(cachePath);
+  const nextCache = {};
   const result = [];
   let entries;
   try {
@@ -65,6 +107,11 @@ export function scanLibraries(rootDir, only = []) {
   } catch (err) {
     throw new Error(`扫不到曲库目录：${rootDir}（${err.message}）`);
   }
+  const useTags = opts.useTags !== false;
+  let tagHits = 0;
+  let tagMiss = 0;
+  let cached = 0;
+
   for (const d of entries) {
     if (!d.isDirectory()) continue;
     if (only.length && !only.includes(d.name)) continue;
@@ -81,7 +128,7 @@ export function scanLibraries(rootDir, only = []) {
       fileSet.set(f.name, path.join(dir, f.name));
     }
 
-    // 第一遍：数每个半边出现几次，用来判断谁是歌手
+    // 文件名兜底用：数每个半边出现几次
     const counts = new Map();
     const items = [];
     for (const [name, full] of fileSet) {
@@ -95,18 +142,45 @@ export function scanLibraries(rootDir, only = []) {
       items.push({ name, full, lrcFile, base, left, right });
     }
 
-    // 第二遍：定歌手和歌名
     const songs = [];
     for (const it of items) {
-      const { artist, title } = it.left
+      const fallback = it.left
         ? decideSide(it.left, it.right, counts)
         : { artist: "", title: stripQuotes(it.base) };
+
+      let tags = null;
+      if (useTags) {
+        let st = null;
+        try {
+          st = fs.statSync(it.full);
+        } catch {
+          /* 忽略了 */
+        }
+        const key = st ? `${it.full}|${st.size}|${Math.round(st.mtimeMs)}` : it.full;
+        if (cache[key]) {
+          tags = cache[key];
+          cached += 1;
+        } else if (st) {
+          tags = await readTags(it.full);
+          if (tags) tagHits += 1;
+          else tagMiss += 1;
+        }
+        if (tags) nextCache[key] = tags;
+      }
+
+      const title = (tags?.title || fallback.title || "").trim();
+      const artist = (tags?.artist || fallback.artist || "").trim();
       if (!title) continue;
-      songs.push({ title, artist, file: it.full, lrc: it.lrcFile });
+      songs.push({ title, artist, file: it.full, lrc: it.lrcFile, fromTag: !!tags?.title });
     }
     if (!songs.length) continue;
     songs.sort((a, b) => a.title.localeCompare(b.title, "zh"));
     result.push({ key: d.name, dir, songs });
+  }
+
+  if (useTags) saveCache(cachePath, nextCache);
+  if (useTags && (tagHits || tagMiss)) {
+    log.info?.(`标签：读到 ${tagHits} 首，没标签 ${tagMiss} 首，缓存 ${cached} 首`);
   }
   result.sort((a, b) => b.songs.length - a.songs.length);
   return result;
